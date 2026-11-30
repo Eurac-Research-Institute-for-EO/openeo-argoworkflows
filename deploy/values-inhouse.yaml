@@ -13,7 +13,9 @@ global:
     oidcPolicies: ""
     stacCatalogueUrl: "https://stac.eurac.edu"
     workspaceRoot: "/user_workspaces"
-    executorImage: "ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:latest"
+    # Pin an immutable tag (CalVer YYYY.MM.DD-<short-sha> from the build-executor
+    # job summary). 3c1138d is the image :latest pointed to when this was pinned.
+    executorImage: "ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:3c1138d"
     daskWorkerCores: "1"
     daskWorkerMemory: "4"
     daskWorkerLimit: "2"

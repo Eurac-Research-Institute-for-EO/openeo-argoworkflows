@@ -1,0 +1,167 @@
+# Trivy security scanning (report-only: never fails, findings are reported in
+# the job summary and in Security -> Code scanning).
+#
+#  * config: Dockerfile / Kubernetes / Helm misconfiguration checks on every
+#    change to those files, and weekly.
+#  * images: weekly re-scan of the published images, so vulnerabilities that
+#    are disclosed after an image was built still get reported.
+#
+# Scheduled runs only fire from the repository's DEFAULT branch, so this file
+# must be present there for the weekly scan to run.
+# Image scans of every new build run in the image build workflow itself.
+name: Trivy security scan
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'  # Mondays 06:00 UTC
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - eurac-main
+      - dev
+    paths:
+      - 'Dockerfile.executor'
+      - '**/Dockerfile'
+      - '**/.dockerignore'
+      - 'deploy/**'
+      - '.github/workflows/trivy.yml'
+  pull_request:
+    paths:
+      - 'Dockerfile.executor'
+      - '**/Dockerfile'
+      - '**/.dockerignore'
+      - 'deploy/**'
+      - '.github/workflows/trivy.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  config:
+    name: Dockerfile / manifest config scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trivy config scan (summary)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          scan-type: config
+          scan-ref: .
+          format: table
+          output: trivy-config.txt
+          severity: CRITICAL,HIGH,MEDIUM
+          exit-code: '0'
+
+      - name: Trivy config scan (SARIF)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy-config.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          limit-severities-for-sarif: true
+          exit-code: '0'
+
+      - name: Add Trivy report to job summary
+        if: always()
+        run: |
+          {
+            echo '### Trivy config scan'
+            echo '```'
+            cat trivy-config.txt 2>/dev/null || echo 'no report produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Pull requests from forks get a read-only token and cannot upload.
+      - name: Upload Trivy results to GitHub Security tab
+        if: >-
+          always() && hashFiles('trivy-config.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-config
+
+  images:
+    name: Weekly image re-scan (${{ matrix.name }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # Tags that are actually deployed. Keep in sync with the deployments.
+        include:
+          - name: api
+            ref: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-api:eurac-main
+          - name: executor
+            ref: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:eurac-main
+    steps:
+      # Trivy picks up these registry credentials from the Docker config.
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan image with Trivy (summary)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          image-ref: ${{ matrix.ref }}
+          format: table
+          output: trivy-image.txt
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Scan image with Trivy (SARIF)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          image-ref: ${{ matrix.ref }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          limit-severities-for-sarif: true
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Add Trivy report to job summary
+        if: always()
+        run: |
+          {
+            echo '### Trivy image scan: `${{ matrix.ref }}`'
+            echo '```'
+            cat trivy-image.txt 2>/dev/null || echo 'no report produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy results to GitHub Security tab
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-weekly-${{ matrix.name }}
