@@ -1,0 +1,11 @@
+# Build context for openeo_argoworkflows/api/Dockerfile.
+# Keep secrets, VCS data and local artefacts out of the context.
+# (tests/ and .devcontainer/ are needed by the `test` stage.)
+.git
+.env
+.env.*
+docker-compose*.yml
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache

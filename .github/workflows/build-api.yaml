@@ -20,6 +20,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: write  # upload Trivy SARIF results
 
     steps:
       - name: Checkout
@@ -37,14 +38,19 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # Immutable, deployable tags: CalVer (build date + short commit SHA) on
+          # eurac-main / dev, plus the bare short SHA on every build. eurac-main
+          # and dev are moving "newest build" pointers only - deployments must
+          # pin the CalVer tag. priority=1000 makes it steps.meta.outputs.version.
           tags: |
+            type=raw,value={{date 'YYYY.MM.DD'}}-{{sha}},priority=1000,enable=${{ github.ref == 'refs/heads/eurac-main' }}
+            type=raw,value=dev-{{date 'YYYY.MM.DD'}}-{{sha}},priority=1000,enable=${{ github.ref == 'refs/heads/dev' }}
             type=sha,prefix=
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/eurac-main' }}
             type=raw,value=eurac-main,enable=${{ github.ref == 'refs/heads/eurac-main' }}
-            type=raw,value=stable,enable=${{ github.ref == 'refs/heads/eurac-main' }}
             type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: openeo_argoworkflows/api
@@ -53,3 +59,77 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           target: prod
+
+      - name: Show deployable image tag
+        run: |
+          {
+            echo '### Image published'
+            echo 'Deploy this immutable tag: `${{ steps.meta.outputs.version }}`'
+            echo ''
+            echo 'All tags:'
+            echo '```'
+            echo '${{ steps.meta.outputs.tags }}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Registry references must be lowercase; the org name is not.
+      - name: Compute image reference
+        id: ref
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: echo "image=${IMAGE,,}" >> "$GITHUB_OUTPUT"
+
+      # Report-only vulnerability scan of the image that was just pushed (by digest).
+      # Never fails the build. Findings go to the run summary and to the repo's
+      # Security -> Code scanning tab. To gate pushes later, scan before pushing
+      # (build with load: true) and set exit-code: '1'.
+      - name: Scan image with Trivy (summary)
+        # A scanner hiccup (e.g. DB download rate limit) must not fail the build.
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          version: v0.76.2
+          image-ref: ${{ steps.ref.outputs.image }}@${{ steps.build.outputs.digest }}
+          format: table
+          output: trivy-image.txt
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Scan image with Trivy (SARIF)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          image-ref: ${{ steps.ref.outputs.image }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          limit-severities-for-sarif: true
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Add Trivy report to job summary
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          {
+            echo '### Trivy image scan: `${{ steps.ref.outputs.image }}@${{ steps.build.outputs.digest }}`'
+            echo '```'
+            cat trivy-image.txt 2>/dev/null || echo 'no report produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy results to GitHub Security tab
+        if: always() && steps.build.outcome == 'success' && hashFiles('trivy-image.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image-api

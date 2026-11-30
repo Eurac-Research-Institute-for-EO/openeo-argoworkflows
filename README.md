@@ -57,22 +57,29 @@ Below is a summary of which tags/revisions are currently referenced, where they 
 
 Two Docker images are built and pushed to GHCR via GitHub Actions workflows.
 
+**Deploy only immutable tags.** Every build on `eurac-main` gets a CalVer tag
+`YYYY.MM.DD-<short-sha>` (e.g. `2026.11.25-a1b2c3d`); `dev` builds get
+`dev-YYYY.MM.DD-<short-sha>`. The tag to deploy is printed in the build
+workflow's job summary. `eurac-main` and `dev` are moving "newest build"
+pointers and must not be used in deployments. `latest` and `stable` are no
+longer published.
+
 #### API Image (`ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-api`)
 
 | Branch | Tags pushed | Workflow |
 |---|---|---|
-| `dev` | `dev`, `sha-<commit>` | `.github/workflows/build-api.yaml` |
-| `eurac-main` | `latest`, `eurac-main`, `stable`, `sha-<commit>` | `.github/workflows/build-api.yaml` |
-| `main` | `sha-<commit>` | `.github/workflows/build-api.yaml` |
+| `dev` | `dev-YYYY.MM.DD-<short-sha>`, `<short-sha>`, `dev` | `.github/workflows/build-api.yaml` |
+| `eurac-main` | `YYYY.MM.DD-<short-sha>`, `<short-sha>`, `eurac-main` | `.github/workflows/build-api.yaml` |
+| `main` | `<short-sha>` | `.github/workflows/build-api.yaml` |
 | Tag `api-*.*.*` | semver tags | `.github/workflows/release.yaml` |
 
 #### Executor Image (`ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor`)
 
 | Branch | Tags pushed | Workflow |
 |---|---|---|
-| `dev` | `dev`, `sha-<commit>` | `.github/workflows/build-executor.yaml` |
-| `eurac-main` | `latest`, `eurac-main`, `stable`, `sha-<commit>` | `.github/workflows/build-executor.yaml` |
-| `main` | `sha-<commit>` | `.github/workflows/build-executor.yaml` |
+| `dev` | `dev-YYYY.MM.DD-<short-sha>`, `<short-sha>`, `dev` | `.github/workflows/build-executor.yaml` |
+| `eurac-main` | `YYYY.MM.DD-<short-sha>`, `<short-sha>`, `eurac-main` | `.github/workflows/build-executor.yaml` |
+| `main` | `<short-sha>` | `.github/workflows/build-executor.yaml` |
 | Tag `executor-*.*.*` | semver tags | `.github/workflows/release.yaml` |
 
 ### How Images are Built
@@ -102,6 +109,7 @@ These are listed in the `pyproject.toml` as regular poetry dependencies. However
 | `main.yaml` | Push/PR to `main`/`eurac-main` | Runs pytest via devcontainer (not triggered on `dev`) |
 | `release.yaml` | Tag `api-*.*.*` or `executor-*.*.*` | Builds & pushes release images to GHCR |
 | `save-result-bridge.yaml` | Weekly schedule or manual dispatch | Integration test with openeo-processes-save-result |
+| `trivy.yml` | Dockerfile/manifest changes, weekly schedule, manual dispatch | Report-only Trivy config scan + weekly re-scan of the published images (results in Security -> Code scanning) |
 
 ### Deployment
 
@@ -110,8 +118,8 @@ Deployment is managed via a separate Helm chart repository: https://github.com/E
 The Helm chart `values.yaml` references the Docker images:
 
 ```yaml
-executorImage: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:latest
-image: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-api:dev
+executorImage: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:2026.11.25-a1b2c3d  # CalVer tag from the build summary
+image: ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-api:2026.11.25-a1b2c3d             # CalVer tag from the build summary
 ```
 
 An in-house override file is available at `deploy/values-inhouse.yaml`.

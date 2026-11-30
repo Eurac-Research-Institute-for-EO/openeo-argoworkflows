@@ -28,10 +28,16 @@ RUN micromamba create -y -p $VIRTUAL_ENV --override-channels -c conda-forge \
         "gdal=${GDAL_VERSION}" \
         pip && \
     micromamba clean -a -y && \
-    $VIRTUAL_ENV/bin/pip install -U pip setuptools && \
-    $VIRTUAL_ENV/bin/pip install poetry==${POETRY_VERSION} poetry-plugin-export
+    $VIRTUAL_ENV/bin/pip install --no-cache-dir -U pip setuptools
 
-ENV PATH="${POETRY_HOME}/bin:${VIRTUAL_ENV}/bin:${PATH}"
+# Poetry is only needed to export the lock file. Keep it in its own venv under
+# POETRY_HOME so neither Poetry nor its dependencies end up in the runtime venv
+# that is copied into the prod image. Only the `poetry` binary goes on PATH.
+RUN python3 -m venv ${POETRY_HOME} && \
+    ${POETRY_HOME}/bin/pip install --no-cache-dir poetry==${POETRY_VERSION} poetry-plugin-export && \
+    ln -s ${POETRY_HOME}/bin/poetry /usr/local/bin/poetry
+
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends g++ git && rm -rf /var/lib/apt/lists/* && \
     git config --global url."https://github.com/".insteadOf "git@github.com:"
@@ -109,13 +115,22 @@ ARG GROUP_ID=1000
 
 WORKDIR /opt/openeo_argoworkflows_executor
 
-COPY --from=base --chown=${USER_ID}:${GROUP_ID} /opt/openeo_argoworkflows_executor/.venv /opt/openeo_argoworkflows_executor/.venv
-COPY --chown=${USER_ID}:${GROUP_ID} ./openeo_argoworkflows/executor/openeo_argoworkflows_executor /opt/openeo_argoworkflows_executor
+# Code and venv stay owned by root: the runtime user can read and execute them
+# but cannot modify installed packages or application code.
+COPY --from=base /opt/openeo_argoworkflows_executor/.venv /opt/openeo_argoworkflows_executor/.venv
+COPY ./openeo_argoworkflows/executor/openeo_argoworkflows_executor /opt/openeo_argoworkflows_executor
 
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*
+# Upgrade first to pick up Debian security fixes published after the base
+# image was built.
+RUN apt-get update && apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -g ${GROUP_ID} -o executor \
-    && useradd -m -u ${USER_ID} -g ${GROUP_ID} -o -s /bin/bash executor
+# Unprivileged runtime user. The UID/GID must stay stable: files already written
+# to the shared user_workspaces PVC are owned by it. No login shell; the home
+# directory is kept for tool caches/config (dask, matplotlib, ...).
+RUN groupadd -g ${GROUP_ID} executor \
+    && useradd -m -u ${USER_ID} -g ${GROUP_ID} -s /usr/sbin/nologin executor
 
 ENV VIRTUAL_ENV=/opt/openeo_argoworkflows_executor/.venv
 ENV CONDA_PREFIX=${VIRTUAL_ENV}
@@ -125,6 +140,7 @@ ENV PROJ_DATA=${VIRTUAL_ENV}/share/proj
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 ENV DASK_GATEWAY_SERVER="http://traefik-openeo-dask-gateway.openeo.svc.cluster.local:80"
 ENV PYTHONPATH="/opt"
+ENV PYTHONUNBUFFERED=1
 
 # Calrissian inspects containers[0] for PVC mounts. In Argo Workflow pods,
 # containers[0] is the 'wait' sidecar which mounts the workspace PVC at
@@ -141,6 +157,10 @@ RUN printf '#!/bin/bash\nexec dask scheduler "$@"\n' > $VIRTUAL_ENV/bin/dask-sch
     printf '#!/bin/bash\nexec dask worker "$@"\n' > $VIRTUAL_ENV/bin/dask-worker && \
     chmod +x $VIRTUAL_ENV/bin/dask-scheduler $VIRTUAL_ENV/bin/dask-worker
 
-USER ${USER_ID}
+# Byte-compile the app code now; the runtime user cannot write __pycache__.
+RUN python -m compileall -q -x '/\.venv/' /opt/openeo_argoworkflows_executor
+
+# Numeric UID:GID so Kubernetes runAsNonRoot can verify it.
+USER ${USER_ID}:${GROUP_ID}
 
 CMD ["openeo_executor"]
