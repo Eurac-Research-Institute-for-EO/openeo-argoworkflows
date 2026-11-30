@@ -15,10 +15,9 @@ on:
 
 env:
   POETRY_VERSION: 2.4.1
-  # Newer Compose builds via Buildx Bake, which blocks the devcontainer CLI's
-  # generated Dockerfile in /tmp (outside the build context) unless --allow=fs.read
-  # is passed. Use the classic compose build path instead.
   COMPOSE_BAKE: "false"
+  # Workaround until we find a version which released this fix: https://github.com/docker/compose/pull/14325
+  BUILDX_BAKE_ENTITLEMENTS_FS: "0"
 
 jobs:
 
