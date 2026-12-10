@@ -160,12 +160,19 @@ microk8s kubectl create secret tls openeo-eurac-tls \
 
 ## Step 6 — Deploy OpenEO via Helm
 
+Pin immutable CalVer image tags (`YYYY.MM.DD-<short-sha>`). The tag of each
+build is shown in the job summary of the `build-api` / `build-executor`
+workflow runs. Do not deploy the moving `eurac-main` / `dev` tags.
+
 ```bash
+API_TAG="2026.11.25-a1b2c3d"       # from the build-api job summary
+EXECUTOR_TAG="2026.11.25-a1b2c3d"  # from the build-executor job summary
+
 microk8s helm3 upgrade --install openeo ~/charts/eodc/openeo-argo -n openeo \
   --set image.repository="ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-api" \
-  --set image.tag="latest" \
-  --set image.pullPolicy="Always" \
-  --set global.env.executorImage="ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:latest" \
+  --set image.tag="${API_TAG}" \
+  --set image.pullPolicy="IfNotPresent" \
+  --set global.env.executorImage="ghcr.io/eurac-research-institute-for-eo/openeo-argoworkflows-executor:${EXECUTOR_TAG}" \
   --set global.env.oidcUrl="https://edp-portal.eurac.edu/auth/realms/edp" \
   --set global.env.oidcOrganisation="eurac" \
   --set global.env.stacCatalogueUrl="https://stac.eurac.edu" \

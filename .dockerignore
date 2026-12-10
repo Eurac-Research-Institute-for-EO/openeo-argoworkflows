@@ -1,0 +1,16 @@
+# Build context for Dockerfile.executor (context = repo root).
+# Keep secrets, VCS data and local artefacts out of the context.
+.git
+.github
+.env
+.env.*
+!.env_sample
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/node_modules
+notebooks
+docs
+examples
+deploy
