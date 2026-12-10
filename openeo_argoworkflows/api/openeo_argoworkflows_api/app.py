@@ -3,15 +3,17 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from openeo_argoworkflows_api.auth import ExtendedAuthenticator
 from openeo_argoworkflows_api.files import ArgoFileRegister
 from openeo_argoworkflows_api.jobs import ArgoJobsRegister
 from openeo_argoworkflows_api.s3 import is_s3_uri, s3_download_stream
 from openeo_argoworkflows_api.settings import ExtendedAppSettings
 from openeo_fastapi.api.app import OpenEOApi
 from openeo_fastapi.api.types import Billing, FileFormat, GisDataType, Plan
+from openeo_fastapi.client.auth import User
 from openeo_fastapi.client.core import OpenEOCore
 from openeo_fastapi.client.psql.engine import get
 from openeo_pg_parser_networkx.process_registry import Process as pgProcess
@@ -129,18 +131,26 @@ api.app.add_middleware(
 )
 
 
-def s3_proxy_download(job_id: uuid.UUID, filename: str):
+def s3_proxy_download(
+    job_id: uuid.UUID,
+    filename: str,
+    user: User = Depends(ExtendedAuthenticator.signed_url_or_validate),
+):
     """Proxy download for S3 result files — bypasses browser CORS restrictions.
 
     Fetches the file from CEPH S3 internally and streams it to the client.
     The browser talks to openeo.eurac.edu (no cross-origin request needed).
+    Requires a login or a signed link (get_results signs these links), and
+    only serves the caller's own jobs.
     """
     from openeo_argoworkflows_api.jobs import ArgoJob
     from openeo_argoworkflows_api.settings import ExtendedAppSettings
 
     job = get(get_model=ArgoJob, primary_key=job_id)
-    if not job:
+    if not job or user is None or str(job.user_id) != str(user.user_id):
         raise HTTPException(status_code=404, detail="Job not found")
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise HTTPException(status_code=404, detail="Result file not found")
 
     settings = ExtendedAppSettings()
     import glob
@@ -176,7 +186,8 @@ def s3_proxy_download(job_id: uuid.UUID, filename: str):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Failed to fetch from S3: {e}")
 
-    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    headers = {"Content-Disposition": f'attachment; filename="{safe_name}"'}
     if content_length:
         headers["Content-Length"] = str(content_length)
 
@@ -195,7 +206,10 @@ class CwlInspectRequest(BaseModel):
     cwl: Optional[str] = None
 
 
-def cwl_inputs_inspect(body: CwlInspectRequest):
+def cwl_inputs_inspect(
+    body: CwlInspectRequest,
+    user: User = Depends(ExtendedAuthenticator.validate),
+):
     """Return a CWL document's input schema for the Web Editor (#129).
 
     Parses the `inputs:` block and flags inputs the executor auto-fills

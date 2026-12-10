@@ -162,6 +162,21 @@ class TestEnumAndDoc:
 class TestCwlInputsEndpoint:
     client = TestClient(app_api)
 
+    @classmethod
+    def setup_class(cls):
+        # The endpoint now requires a login; act as a logged-in user.
+        import uuid
+
+        from openeo_argoworkflows_api.auth import ExtendedAuthenticator
+        from openeo_fastapi.client.auth import User
+
+        user = User(user_id=uuid.uuid4(), oidc_sub="tester@testing.eu")
+        app_api.dependency_overrides[ExtendedAuthenticator.validate] = lambda: user
+
+    @classmethod
+    def teardown_class(cls):
+        app_api.dependency_overrides.clear()
+
     def test_inline_cwl_returns_schema(self):
         resp = self.client.post(ENDPOINT, json={"cwl": _INLINE_CWL})
         assert resp.status_code == 200
