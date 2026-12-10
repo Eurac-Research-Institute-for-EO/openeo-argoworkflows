@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import hmac
 import logging
+import time
 import uuid
 from urllib import parse
 from uuid import UUID
@@ -17,16 +18,18 @@ logger = logging.getLogger("")
 
 
 # Signed url Classes
+#
+# Signed URLs let a user hand out a time-limited link to one of their result
+# files. The signing key is ALWAYS the server-side OPENEO_SIGN_KEY: the
+# KeyName in the URL is only checked, never used to look up a key (#197).
+SIGN_KEY_NAME = "OPENEO_SIGN_KEY"
+
+
 class SignedQuery(BaseModel):
-    Expires: datetime.datetime
+    Expires: int
     KeyName: str
     UserId: UUID
     Signature: str
-
-    @field_validator("Expires", mode="before")
-    @classmethod
-    def expires_as_datetime(cls, v):
-        return datetime.datetime.fromtimestamp(int(v))
 
 
 class SignedUrl(BaseModel):
@@ -36,12 +39,33 @@ class SignedUrl(BaseModel):
     @field_validator("query", mode="before")
     @classmethod
     def query_to_dict(cls, v):
-        params = v.split("&")
-        query_dict = {}
-        for x in params:
-            parameter = x.split("=")
-            query_dict[parameter[0]] = parameter[1]
-        return query_dict
+        if isinstance(v, str):
+            return dict(parse.parse_qsl(v, keep_blank_values=True))
+        return v
+
+
+def _signing_key() -> bytes:
+    """Return the server-side signing key, decoded.
+
+    Raises RuntimeError if OPENEO_SIGN_KEY is missing or not valid base64, so a
+    misconfigured deployment fails loudly instead of signing with a guessable key.
+    """
+    settings = ExtendedAppSettings()
+    raw = settings.OPENEO_SIGN_KEY
+    if not raw:
+        raise RuntimeError("OPENEO_SIGN_KEY is not set; signed URLs are disabled.")
+    try:
+        key = base64.urlsafe_b64decode(str(raw))
+    except Exception as exc:  # binascii.Error, ValueError
+        raise RuntimeError("OPENEO_SIGN_KEY is not valid urlsafe base64.") from exc
+    if len(key) < 16:
+        raise RuntimeError("OPENEO_SIGN_KEY must decode to at least 16 bytes.")
+    return key
+
+
+def _signature(key: bytes, url_to_sign: str) -> str:
+    digest = hmac.new(key, url_to_sign.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode("utf-8").rstrip("=")
 
 
 def validate_authorization(authorization: str = Header()):
@@ -84,62 +108,40 @@ class ExtendedAuthenticator(Authenticator):
         return user
 
     @classmethod
-    def sign_url(cls, url, key_name: str, user_id: str, expiration_time: int):
-        """Gets the Signed URL string for the specified URL and configuration.
+    def sign_url(cls, url, key_name: str, user_id: str, expiration_time):
+        """Return `url` with Expires, KeyName, UserId and Signature appended.
 
         Args:
-            url: URL to sign as a string.
-            key_name: name of the signing key as a string.
-            base64_key: signing key as a base64 encoded string.
-            expiration_time: expiration time as a UTC datetime object.
-
-        Returns:
-            Returns the Signed URL appended with the query parameters based on the
-            specified configuration.
+            url: URL (path) to sign.
+            key_name: must be "OPENEO_SIGN_KEY"; kept for backwards compatibility.
+            user_id: the user the link grants access as.
+            expiration_time: a datetime (naive = local time) or a unix timestamp.
         """
-        settings = ExtendedAppSettings()
+        if key_name != SIGN_KEY_NAME:
+            raise ValueError(f"Unsupported signing key name: {key_name!r}")
+
+        if isinstance(expiration_time, datetime.datetime):
+            expiration_timestamp = int(expiration_time.timestamp())
+        else:
+            expiration_timestamp = int(expiration_time)
+
         stripped_url = url.strip()
         parsed_url = parse.urlsplit(stripped_url)
-        query_params = parse.parse_qs(parsed_url.query, keep_blank_values=True)
-        epoch = datetime.datetime(1970, 1, 1, 0, 0)
-        expiration_timestamp = int((expiration_time - epoch).total_seconds())
+        separator = "&" if parsed_url.query else "?"
 
-        base64_key = settings.__getattribute__(key_name).__str__()
-        decoded_key = base64.urlsafe_b64decode(base64_key)
-
-        url_pattern = (
-            "{url}{separator}Expires={expires}&KeyName={key_name}&UserId={user_id}"
+        url_to_sign = (
+            f"{stripped_url}{separator}Expires={expiration_timestamp}"
+            f"&KeyName={SIGN_KEY_NAME}&UserId={user_id}"
         )
-
-        url_to_sign = url_pattern.format(
-            url=stripped_url,
-            separator="&" if query_params else "?",
-            expires=expiration_timestamp,
-            key_name=key_name,
-            user_id=str(user_id),
-        )
-
-        digest = hmac.new(
-            decoded_key, url_to_sign.encode("utf-8"), hashlib.sha1
-        ).digest()
-        signature = base64.urlsafe_b64encode(digest).decode("utf-8")
-
-        signed_url = "{url}&Signature={signature}".format(
-            url=url_to_sign, signature=signature
-        )
-
-        return signed_url
+        signature = _signature(_signing_key(), url_to_sign)
+        return f"{url_to_sign}&Signature={signature}"
 
     @classmethod
     def verify_signed_url(cls, url: str):
-        """ """
+        """Check that the URL carries the signed-URL query parameters."""
         try:
             SignedUrl(path=url.split("?")[0], query=url.split("?")[1])
-        except ValidationError:
-            raise HTTPException(
-                status_code=401, detail="Signed URL could not be parsed."
-            )
-        except IndexError:
+        except (ValidationError, IndexError):
             raise HTTPException(
                 status_code=401, detail="Signed URL could not be parsed."
             )
@@ -147,28 +149,42 @@ class ExtendedAuthenticator(Authenticator):
 
     @classmethod
     async def validate_signed_url(cls, request: Request):
-        """ """
-        original_url = request.url.__str__()
-        parsed = parse.urlparse(original_url)
-        signed_url = SignedUrl(path=parsed.path, query=parsed.query)
+        """Return the user a signed URL grants access as, or raise 401."""
+        unauthorized = HTTPException(status_code=401, detail="Signed URL not valid.")
 
-        derived_url = cls.sign_url(
-            signed_url.path,
-            signed_url.query.KeyName,
-            str(signed_url.query.UserId),
-            signed_url.query.Expires,
-        )
+        path = request.url.path
+        raw_query = request.url.query
+        marker = "&Signature="
+        if marker not in raw_query:
+            raise unauthorized
+        signed_part, given_signature = raw_query.rsplit(marker, 1)
 
-        parsed_derived = parse.urlparse(derived_url)
+        try:
+            signed_url = SignedUrl(path=path, query=raw_query)
+        except ValidationError:
+            raise unauthorized
 
-        if parsed_derived.query != parsed.query:
-            raise HTTPException(status_code=401, detail="Signed URL not valid.")
-        else:
-            user = engine.get(
-                get_model=User,
-                primary_key=signed_url.query.UserId,
-            )
-            return user
+        # The key is never chosen by the caller (#197).
+        if signed_url.query.KeyName != SIGN_KEY_NAME:
+            raise unauthorized
+
+        if signed_url.query.Expires < int(time.time()):
+            raise HTTPException(status_code=401, detail="Signed URL has expired.")
+
+        try:
+            key = _signing_key()
+        except RuntimeError:
+            logger.error("Signed URL rejected: OPENEO_SIGN_KEY is not configured.")
+            raise unauthorized
+
+        expected = _signature(key, f"{path}?{signed_part}")
+        if not hmac.compare_digest(expected, parse.unquote(given_signature)):
+            raise unauthorized
+
+        user = engine.get(get_model=User, primary_key=signed_url.query.UserId)
+        if not user:
+            raise unauthorized
+        return user
 
 
 # Make Depends(Authenticator.validate) in inherited upstream routes (e.g.
