@@ -67,7 +67,7 @@ def test_signed_urls(a_mock_user, a_mock_job, mock_settings):
         test_path,
         "OPENEO_SIGN_KEY",
         str(a_mock_user.user_id),
-        datetime.datetime.fromtimestamp(1678692590),
+        datetime.datetime.now() + datetime.timedelta(hours=1),
     )
 
     app = TestClient(app_api)
