@@ -14,14 +14,14 @@ def test_file_download(user_validate, a_mock_user, mock_settings):
     user_validate.return_value = a_mock_user
 
     fs = fsspec.filesystem(protocol="file")
-    user_id = uuid4()
 
     create(create_object=a_mock_user)
 
     app = TestClient(app_api)
 
-    # Ensure 'users workspace' exists
-    user_dir = mock_settings.OPENEO_WORKSPACE_ROOT / user_id.__str__()
+    # The file lives in the calling user's own workspace and is requested by
+    # its path relative to that workspace (absolute paths are refused, #SEC-05).
+    user_dir = mock_settings.OPENEO_WORKSPACE_ROOT / str(a_mock_user.user_id)
     fs.mkdir(str(user_dir))
 
     original_file = (
@@ -38,7 +38,7 @@ def test_file_download(user_validate, a_mock_user, mock_settings):
     headers = {"Authorization": "Bearer /oidc/egi/toetoetoeken"}
 
     resp = app.get(
-        f"{mock_settings.OPENEO_PREFIX}/files/{file_in_workspace}", headers=headers
+        f"{mock_settings.OPENEO_PREFIX}/files/process_graph.json", headers=headers
     )
 
     assert resp.status_code == 200

@@ -27,6 +27,24 @@ def _validate_auth(authorization: str = Header()):
 
 fs = fsspec.filesystem(protocol="file")
 
+_NOT_FOUND = "File not found in user workspace."
+
+
+def safe_join(base: Path, path: str) -> Path:
+    """Join `path` onto `base` and refuse anything that ends up outside `base`.
+
+    The path is resolved first (following symlinks), so `..`, `%2E%2E`,
+    absolute paths and symlinks pointing out of the workspace are all rejected
+    with a 404, exactly like a missing file.
+    """
+    if "\x00" in path:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    base_resolved = Path(base).resolve()
+    candidate = (base_resolved / path.lstrip("/")).resolve()
+    if candidate != base_resolved and not candidate.is_relative_to(base_resolved):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    return candidate
+
 
 @dataclass
 class ByteRange:
@@ -75,17 +93,10 @@ class ArgoFileRegister(FilesRegister):
         """Does the give path exist in the user workspace?
         If yes, return the absolute path."""
 
-        # Get the user workspace
         user_workspace = self.settings.OPENEO_WORKSPACE_ROOT / str(user.user_id)
-        # Does the file exist in the workspace?
-        absolute_path = user_workspace / path
-        try:
-            fs.exists(absolute_path)
-        except FileNotFoundError:
-            raise HTTPException(
-                status_code=404, detail="File not found in user workspace."
-            )
-
+        absolute_path = safe_join(user_workspace, path)
+        if absolute_path == user_workspace.resolve() or not absolute_path.exists():
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
         return absolute_path
 
     def file_header(
@@ -142,17 +153,18 @@ class ArgoFileRegister(FilesRegister):
 
         def tar_stream(path: Path):
             import tarfile
+            import tempfile
 
             chunk_size = (1024 * 1024) * 4
-            buffer = io.BytesIO()
-            tar = tarfile.open(mode="w", fileobj=buffer)
-            try:
-                tar.add(path, arcname=path.name)
-            finally:
-                tar.close()
-            buffer.seek(0)
-            while chunk := buffer.read(chunk_size):
-                yield chunk
+            # Spool to disk past 64 MiB instead of holding the archive in memory.
+            with tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024) as buffer:
+                with tarfile.open(mode="w", fileobj=buffer) as tar:
+                    # Never follow symlinks out of the workspace into the archive.
+                    tar.dereference = False
+                    tar.add(path, arcname=path.name)
+                buffer.seek(0)
+                while chunk := buffer.read(chunk_size):
+                    yield chunk
 
         absolute_path = self.validate_path(path, user)
 
@@ -260,16 +272,12 @@ class ArgoFileRegister(FilesRegister):
             root_dir=self.settings.OPENEO_WORKSPACE_ROOT, user_id=str(user.user_id)
         )
 
-        split_path = [part for part in path.split("/") if "/" in path]
-
-        if split_path:
-            subdir = "".join([part + "/" for part in split_path[:-1] if part])
-            upload_dir = space.files_directory / subdir
-            if not fs.exists(upload_dir):
-                fs.mkdir(upload_dir)
+        upload_dest = safe_join(space.files_directory, path)
+        if upload_dest == space.files_directory.resolve() or upload_dest.is_dir():
+            raise HTTPException(status_code=400, detail="Path must point to a file.")
+        upload_dest.parent.mkdir(parents=True, exist_ok=True)
 
         try:
-            upload_dest = space.files_directory / path
 
             form_data = await request.form()
 
@@ -313,9 +321,9 @@ class ArgoFileRegister(FilesRegister):
             root_dir=self.settings.OPENEO_WORKSPACE_ROOT, user_id=str(user.user_id)
         )
 
-        absolute_path = space.files_directory / path
+        absolute_path = safe_join(space.files_directory, path)
 
-        if fs.exists(absolute_path):
+        if absolute_path.is_file():
             fs.rm_file(absolute_path)
 
             return Response(
