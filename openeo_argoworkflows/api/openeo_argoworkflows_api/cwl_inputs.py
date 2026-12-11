@@ -11,6 +11,9 @@ separate build contexts and cannot share a module today — keep them in sync.
 Tracked as tech debt: unify into a shared package once a dev env exists.
 """
 
+import ipaddress
+import socket
+import urllib.parse
 import urllib.request
 
 import yaml
@@ -23,17 +26,52 @@ AUTO_FILLED_INPUTS = ("job_id", "user_id", "openeo_data")
 _MAX_CWL_BYTES = 1 * 1024 * 1024  # 1 MiB
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: a public URL must not bounce us to an internal host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Redirects are not allowed when fetching CWL")
+
+
+def _assert_public_host(url: str) -> None:
+    """SSRF guard: the URL's host must resolve only to public addresses.
+
+    Blocks loopback, private (10/8, 172.16/12, 192.168/16, fc00::/7),
+    link-local (incl. cloud metadata 169.254.169.254), reserved, multicast
+    and unspecified addresses.
+    """
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        raise ValueError("URL has no host")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve host '{host}'") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError(f"Host '{host}' resolves to a non-public address")
+
+
 def fetch_cwl_text(url: str, timeout: int = 15) -> str:
     """Download a CWL document over http(s). Patched out in tests.
 
-    Only http/https are allowed (basic SSRF guard — no file://, ftp://, etc.).
+    SSRF guard: only http/https, only hosts that resolve to public
+    addresses, and no redirects.
     """
     scheme = url.split("://", 1)[0].lower() if "://" in url else ""
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme '{scheme}': only http/https allowed")
-    with urllib.request.urlopen(
-        url, timeout=timeout
-    ) as resp:  # noqa: S310 (scheme checked)
+    _assert_public_host(url)
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(url, timeout=timeout) as resp:  # noqa: S310 (checked above)
         return resp.read(_MAX_CWL_BYTES + 1).decode("utf-8")
 
 

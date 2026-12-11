@@ -459,6 +459,15 @@ class ArgoJobsRegister(JobsRegister):
                             api_base=API_SELF_URL,
                             openeo_prefix=self.settings.OPENEO_PREFIX,
                         )
+                        # The proxy endpoint needs a login or a signed link;
+                        # sign it so browser downloads keep working.
+                        if signed_href.startswith(API_SELF_URL):
+                            signed_href = API_SELF_URL + ExtendedAuthenticator.sign_url(
+                                url=signed_href[len(API_SELF_URL) :],
+                                key_name="OPENEO_SIGN_KEY",
+                                user_id=user.user_id,
+                                expiration_time=expiry,
+                            )
                     else:
                         # Result is on local PVC — serve via signed API file URL (backward compat)
                         user_ws_prefix = str(wspace.user_directory) + "/"
