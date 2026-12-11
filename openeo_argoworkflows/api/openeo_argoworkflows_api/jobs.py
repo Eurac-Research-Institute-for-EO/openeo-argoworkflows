@@ -78,6 +78,24 @@ class UserWorkspace(BaseModel):
             return self.stac_directory / f"{self.job_id}.json"
 
 
+def _owned_job_or_404(job_id: uuid.UUID, user: User) -> ArgoJob:
+    """Return the job if it exists AND belongs to `user`, otherwise 404.
+
+    Another user's job is reported exactly like a missing one, so the
+    response does not reveal whether a job ID exists (#200).
+    """
+    job = engine.get(get_model=ArgoJob, primary_key=job_id)
+    if not job or user is None or str(job.user_id) != str(user.user_id):
+        raise HTTPException(
+            status_code=404,
+            detail=Error(
+                code="JobNotFound",
+                message=f"The batch job '{job_id}' does not exist.",
+            ),
+        )
+    return job
+
+
 class ArgoJobsRegister(JobsRegister):
     def __init__(self, settings, links) -> None:
         super().__init__(settings, links)
@@ -152,16 +170,33 @@ class ArgoJobsRegister(JobsRegister):
             },
         )
 
+    def get_job(
+        self, job_id: uuid.UUID, user: User = Depends(ExtendedAuthenticator.validate)
+    ):
+        _owned_job_or_404(job_id, user)
+        return super().get_job(job_id, user)
+
+    def update_job(
+        self,
+        job_id: uuid.UUID,
+        body: JobsRequest,
+        user: User = Depends(ExtendedAuthenticator.validate),
+    ):
+        job = _owned_job_or_404(job_id, user)
+        if job.status in (Status.queued, Status.running):
+            raise HTTPException(
+                status_code=400,
+                detail=Error(
+                    code="JobLocked",
+                    message="The job is queued or running and cannot be modified.",
+                ),
+            )
+        return super().update_job(job_id, body, user)
+
     def start_job(
         self, job_id: uuid.UUID, user: User = Depends(ExtendedAuthenticator.validate)
     ):
-        job = engine.get(get_model=ArgoJob, primary_key=job_id)
-
-        if not job:
-            raise HTTPException(
-                status_code=404,
-                detail="Job was not found for this ID",
-            )
+        job = _owned_job_or_404(job_id, user)
 
         if (job.status == Status.queued) or (job.status == Status.running):
             raise HTTPException(
@@ -201,7 +236,7 @@ class ArgoJobsRegister(JobsRegister):
     def delete_job(
         self, job_id: uuid.UUID, user: User = Depends(ExtendedAuthenticator.validate)
     ):
-        job = engine.get(get_model=ArgoJob, primary_key=job_id)
+        job = _owned_job_or_404(job_id, user)
         if job.status in (Status.queued, Status.running):
             try:
                 self.workflows_service.stop_workflow(
@@ -233,7 +268,7 @@ class ArgoJobsRegister(JobsRegister):
     def cancel_job(
         self, job_id: uuid.UUID, user: User = Depends(ExtendedAuthenticator.validate)
     ):
-        job = engine.get(get_model=ArgoJob, primary_key=job_id)
+        job = _owned_job_or_404(job_id, user)
 
         if (job.status != Status.queued) and (job.status != Status.running):
             raise HTTPException(
@@ -263,11 +298,10 @@ class ArgoJobsRegister(JobsRegister):
             status_code=204, content="Process the job has been successfully canceled."
         )
 
-    def logs(self, job_id: uuid.UUID):
-        job = engine.get(get_model=ArgoJob, primary_key=job_id)
-
-        if not job:
-            raise HTTPException(404, "Job not found.")
+    def logs(
+        self, job_id: uuid.UUID, user: User = Depends(ExtendedAuthenticator.validate)
+    ):
+        job = _owned_job_or_404(job_id, user)
 
         if not job.workflowname:
             raise HTTPException(404, "No Job run found for this Job.")
@@ -345,7 +379,7 @@ class ArgoJobsRegister(JobsRegister):
 
         """
 
-        job = engine.get(get_model=ArgoJob, primary_key=job_id)
+        job = _owned_job_or_404(job_id, user)
 
         wspace = UserWorkspace(
             root_dir=self.settings.OPENEO_WORKSPACE_ROOT,
